@@ -10,8 +10,14 @@
 // Compilação Windows (MSVC + FreeGLUT):
 //   cl /O2 polygon_benchmark.cpp opengl32.lib glu32.lib freeglut.lib
 //
-// Uso: execute o programa. No console sai o log FPS, hardware e resultados.
+// Uso interativo: execute o programa. No console sai o log FPS, hardware e resultados.
 // CSV é escrito em results.csv no diretório atual.
+//
+// Uso em modo automático (batch):
+//   bench --auto --level N --light L --tex T --duration MS --warmup MS
+//   - inicia já com a configuração pedida;
+//   - mede por 'duration' ms após 'warmup' ms de aquecimento;
+//   - grava uma linha em results.csv e encerra o processo (exit 0).
 // ============================================================================
 
 #ifdef _WIN32
@@ -67,10 +73,16 @@ static int   g_frameCount = 0;
 static int   g_lastTimerMs = 0;
 static float g_fps        = 0.0f;
 
-// ----- Medição (10 s) ---------------------------------------------------
-static bool g_measuring      = false;
-static int  g_measureStartMs = 0;
-static int  g_measureFrames  = 0;
+// ----- Medição (10 s por padrão) ----------------------------------------
+static bool g_measuring         = false;
+static int  g_measureStartMs    = 0;
+static int  g_measureFrames     = 0;
+static int  g_measureDurationMs = 10000;
+
+// ----- Modo automático (batch) ------------------------------------------
+static bool g_autoMode      = false;   // ativado por --auto
+static bool g_needAutoStart = false;   // dispara após a janela estar pronta
+static int  g_warmupMs      = 1000;    // aquecimento antes de medir
 
 // ----- Caminhos ---------------------------------------------------------
 static const char* CSV_FILE  = "results.csv";
@@ -172,7 +184,6 @@ static void printGLInfo(FILE* out) {
     fprintf(out, "OpenGL Version    : %s\n", version  ? (const char*)version  : "?");
     fprintf(out, "GLSL Version      : %s\n", glsl     ? (const char*)glsl     : "(none)");
 
-    // VRAM (extensões específicas de fabricante, quando disponíveis)
     const char* ext = (const char*)glGetString(GL_EXTENSIONS);
     if (ext && strstr(ext, "GL_NVX_gpu_memory_info")) {
         GLint total = 0;
@@ -187,7 +198,6 @@ static void printGLInfo(FILE* out) {
 }
 
 static void printHardwareInfo() {
-    // Console
     printf("\n================= HARDWARE =================\n");
     printf("CPU              : %s\n", getCPUModel().c_str());
     printf("CPU threads      : %d\n", getCPUCores());
@@ -196,8 +206,8 @@ static void printHardwareInfo() {
     printf("OS               : %s\n", getOSName().c_str());
     printGLInfo(stdout);
     printf("===========================================\n\n");
+    fflush(stdout);
 
-    // Arquivo
     FILE* f = fopen(HW_FILE, "w");
     if (!f) return;
     fprintf(f, "==== Hardware detectado em %s ====\n", __DATE__ " " __TIME__);
@@ -212,8 +222,6 @@ static void printHardwareInfo() {
 // =========================================================================
 // GEOMETRIA
 // =========================================================================
-// Esfera UV. Triângulos por esfera ≈ slices * stacks * 2 (as faixas polares
-// contêm triângulos degenerados, desprezíveis para o experimento).
 static GLuint buildSphereList(int slices, int stacks) {
     GLuint list = glGenLists(1);
     glNewList(list, GL_COMPILE);
@@ -239,7 +247,6 @@ static GLuint buildSphereList(int slices, int stacks) {
     return list;
 }
 
-// Toro (tris ≈ 2 * major * minor)
 static GLuint buildTorusList(int major, int minor, float R, float r) {
     GLuint list = glGenLists(1);
     glNewList(list, GL_COMPILE);
@@ -250,13 +257,11 @@ static GLuint buildTorusList(int major, int minor, float R, float r) {
         for (int j = 0; j <= minor; ++j) {
             float v = 2.0f * PI * (float)j / minor;
             float cv = cosf(v), sv = sinf(v);
-            // lado u1
             float x1 = (R + r * cv) * cosf(u1);
             float y1 = (R + r * cv) * sinf(u1);
             float z1 = r * sv;
             glNormal3f(cv * cosf(u1), cv * sinf(u1), sv);
             glVertex3f(x1, y1, z1);
-            // lado u2
             float x2 = (R + r * cv) * cosf(u2);
             float y2 = (R + r * cv) * sinf(u2);
             float z2 = r * sv;
@@ -269,7 +274,6 @@ static GLuint buildTorusList(int major, int minor, float R, float r) {
     return list;
 }
 
-// Chão: grid de quads
 static GLuint buildGroundList(int n) {
     GLuint list = glGenLists(1);
     glNewList(list, GL_COMPILE);
@@ -292,7 +296,6 @@ static GLuint buildGroundList(int n) {
     return list;
 }
 
-// Textura xadrez procedimental 256×256
 static GLuint createCheckerTexture(int size, int checks) {
     std::vector<unsigned char> data(size * size * 3);
     int block = size / checks;
@@ -318,14 +321,11 @@ static GLuint createCheckerTexture(int size, int checks) {
 // CONFIGURAÇÃO DE NÍVEL / POLYGONS
 // =========================================================================
 static void rebuildForLevel(int L) {
-    // Subdivisão da esfera: 8, 16, 32, 64, 128, 256 (cap a partir de L=5)
     int s = 8 << (L < 5 ? L : 5);
     if (s > 256) s = 256;
 
-    // Instâncias orbitais: 8 + 8*L  (8, 16, 24, ...)
     int inst = 8 + 8 * L;
 
-    // Reconstrói display list da esfera apenas quando a subdivisão muda
     bool needRebuild = (s != g_slices || g_sphereList == 0);
     g_slices    = s;
     g_stacks    = s;
@@ -349,6 +349,7 @@ static void rebuildForLevel(int L) {
 
     printf("[LEVEL %d] %dx%d por esfera, %d instâncias -> %lld tris (total %lld)\n",
            L, g_slices, g_stacks, g_instances, sphereTotal, g_totalTris);
+    fflush(stdout);
 }
 
 // =========================================================================
@@ -373,12 +374,10 @@ static void setupLighting() {
     glLightfv(GL_LIGHT0, GL_SPECULAR, specular);
 
     if (g_lightMode == 1) {
-        // Point light acima do centro
         GLfloat pos[] = { 0.0f, 12.0f, 0.0f, 1.0f };
         glLightfv(GL_LIGHT0, GL_POSITION, pos);
         glLightf (GL_LIGHT0, GL_SPOT_CUTOFF, 180.0f);
     } else {
-        // Spotlight apontado para o centro, vindo de cima e da frente
         GLfloat pos[] = { 6.0f, 12.0f, 6.0f, 1.0f };
         GLfloat dir[] = { -0.5f, -1.0f, -0.5f };
         glLightfv(GL_LIGHT0, GL_POSITION,       pos);
@@ -431,26 +430,32 @@ static void stopMeasure() {
     printf("[MEASURE] level=%d tris=%lld light=%d tex=%d dur=%dms frames=%d FPS=%.2f\n",
            g_level, g_totalTris, g_lightMode, (int)g_textures,
            elapsed, g_measureFrames, avg);
+    fflush(stdout);
     appendCSV(g_level, g_totalTris, g_lightMode, g_textures, avg,
               elapsed, g_measureFrames);
+
+    if (g_autoMode) exit(0);   // modo batch: termina após gravar o CSV
 }
 
 static void measureTimer(int) {
     if (!g_measuring) return;
     int elapsed = glutGet(GLUT_ELAPSED_TIME) - g_measureStartMs;
-    if (elapsed >= 10000) { stopMeasure(); return; }
+    if (elapsed >= g_measureDurationMs) { stopMeasure(); return; }
     glutTimerFunc(100, measureTimer, 0);
 }
 
 static void startMeasure() {
     if (g_measuring) return;
-    g_measuring       = true;
-    g_measureFrames   = 0;
-    g_measureStartMs  = glutGet(GLUT_ELAPSED_TIME);
-    printf("[MEASURE] iniciando (10 s) level=%d tris=%lld light=%d tex=%d\n",
-           g_level, g_totalTris, g_lightMode, (int)g_textures);
+    g_measuring      = true;
+    g_measureFrames  = 0;
+    g_measureStartMs = glutGet(GLUT_ELAPSED_TIME);
+    printf("[MEASURE] iniciando (%d ms) level=%d tris=%lld light=%d tex=%d\n",
+           g_measureDurationMs, g_level, g_totalTris, g_lightMode, (int)g_textures);
+    fflush(stdout);
     glutTimerFunc(100, measureTimer, 0);
 }
+
+static void startMeasureDeferred(int) { startMeasure(); }
 
 // =========================================================================
 // DESENHO
@@ -479,7 +484,7 @@ static void display() {
               0.0, 0.0, 0.0,
               0.0, 1.0, 0.0);
 
-    if (!g_paused) g_animTime += 0.016f; // ~60 Hz simulado
+    if (!g_paused) g_animTime += 0.016f;
 
     setupLighting();
 
@@ -490,11 +495,9 @@ static void display() {
         glDisable(GL_TEXTURE_2D);
     }
 
-    // Chão
     glColor3f(0.55f, 0.55f, 0.55f);
     glCallList(g_groundList);
 
-    // Toro central animado
     glPushMatrix();
     glRotatef(g_animTime * 20.0f, 0.0f, 1.0f, 0.0f);
     glRotatef(90.0f, 1.0f, 0.0f, 0.0f);
@@ -502,7 +505,6 @@ static void display() {
     glCallList(g_torusList);
     glPopMatrix();
 
-    // Esferas orbitais
     for (int i = 0; i < g_instances; ++i) {
         float a = 2.0f * PI * (float)i / (float)g_instances + g_animTime * 0.4f;
         float r = 4.5f + (i % 3) * 0.6f;
@@ -518,14 +520,13 @@ static void display() {
         glPopMatrix();
     }
 
-    // HUD
     char buf[256];
     const char* lightNames[3] = { "none", "point", "spot" };
     snprintf(buf, sizeof(buf),
              "FPS: %.1f | Level: %d | Tris: %lld | Light: %s | Tex: %s%s",
              g_fps, g_level, g_totalTris, lightNames[g_lightMode],
              g_textures ? "ON" : "OFF",
-             g_measuring ? " | [MEDINDO 10s]" : "");
+             g_measuring ? " | [MEDINDO]" : "");
     drawText(10, glutGet(GLUT_WINDOW_HEIGHT) - 20, buf);
 
     ++g_frameCount;
@@ -535,6 +536,10 @@ static void display() {
 }
 
 static void idle() {
+    if (g_needAutoStart) {
+        g_needAutoStart = false;
+        glutTimerFunc(g_warmupMs, startMeasureDeferred, 0);
+    }
     glutPostRedisplay();
 }
 
@@ -545,6 +550,7 @@ static void timer1s(int) {
         g_fps = (g_frameCount * 1000.0f) / dt;
         printf("[FPS] %.2f | level=%d tris=%lld light=%d tex=%d\n",
                g_fps, g_level, g_totalTris, g_lightMode, (int)g_textures);
+        fflush(stdout);
     }
     g_frameCount  = 0;
     g_lastTimerMs = now;
@@ -593,7 +599,24 @@ static void keyboard(unsigned char key, int, int) {
 // MAIN
 // =========================================================================
 int main(int argc, char** argv) {
-    glutInit(&argc, argv);
+    // --- Parse dos argumentos do modo batch (antes do glutInit) ----------
+    int  argLevel = 0, argLight = 0, argTex = 0;
+    bool argAuto  = false;
+    std::vector<char*> glut_argv;
+    if (argc > 0) glut_argv.push_back(argv[0]);
+    for (int i = 1; i < argc; ++i) {
+        std::string s = argv[i];
+        if      (s == "--auto")                           argAuto = true;
+        else if (s == "--level"    && i + 1 < argc)       argLevel = atoi(argv[++i]);
+        else if (s == "--light"    && i + 1 < argc)       argLight = atoi(argv[++i]);
+        else if (s == "--tex"      && i + 1 < argc)       argTex   = atoi(argv[++i]);
+        else if (s == "--duration" && i + 1 < argc)       g_measureDurationMs = atoi(argv[++i]);
+        else if (s == "--warmup"   && i + 1 < argc)       g_warmupMs = atoi(argv[++i]);
+        else glut_argv.push_back(argv[i]); // deixa para o GLUT (não deve haver)
+    }
+    int glut_argc = (int)glut_argv.size();
+
+    glutInit(&glut_argc, glut_argv.data());
     glutInitDisplayMode(GLUT_DOUBLE | GLUT_RGB | GLUT_DEPTH);
     glutInitWindowSize(1024, 768);
     glutCreateWindow("Polygon Benchmark — FPS x Polígonos");
@@ -606,13 +629,20 @@ int main(int argc, char** argv) {
     ensureCSVHeader();
     printHardwareInfo();
 
-    // Geometria fixa
     g_torusList  = buildTorusList(128, 32, 2.5f, 0.9f);
     g_groundList = buildGroundList(16);
     g_texID      = createCheckerTexture(256, 8);
 
-    // Nível inicial
-    rebuildForLevel(g_level);
+    if (argAuto) {
+        g_autoMode      = true;
+        g_level         = argLevel;
+        g_lightMode     = argLight;
+        g_textures      = (argTex != 0);
+        rebuildForLevel(g_level);
+        g_needAutoStart = true;
+    } else {
+        rebuildForLevel(g_level);
+    }
 
     glutDisplayFunc(display);
     glutReshapeFunc(reshape);
@@ -622,18 +652,21 @@ int main(int argc, char** argv) {
 
     g_lastTimerMs = glutGet(GLUT_ELAPSED_TIME);
 
-    printf("\n================ CONTROLES ================\n");
-    printf(" '+' / '-'      : aumenta/diminui nível de polígonos\n");
-    printf(" '1'            : sem iluminação (Config A / D)\n");
-    printf(" '2'            : point light    (Config B / E)\n");
-    printf(" '3'            : spotlight      (Config C / F)\n");
-    printf(" 'T'            : alterna texturas ON/OFF\n");
-    printf(" 'P'            : pausa/retoma animação\n");
-    printf(" 'M'            : inicia medição automática (10 s, grava CSV)\n");
-    printf(" 'H'            : reimprime hardware\n");
-    printf(" 'R'            : reset (nível 0, sem luz, sem texturas)\n");
-    printf(" 'Q' / ESC      : encerra\n");
-    printf("===========================================\n\n");
+    if (!argAuto) {
+        printf("\n================ CONTROLES ================\n");
+        printf(" '+' / '-'      : aumenta/diminui nível de polígonos\n");
+        printf(" '1'            : sem iluminação (Config A / D)\n");
+        printf(" '2'            : point light    (Config B / E)\n");
+        printf(" '3'            : spotlight      (Config C / F)\n");
+        printf(" 'T'            : alterna texturas ON/OFF\n");
+        printf(" 'P'            : pausa/retoma animação\n");
+        printf(" 'M'            : inicia medição automática (10 s, grava CSV)\n");
+        printf(" 'H'            : reimprime hardware\n");
+        printf(" 'R'            : reset (nível 0, sem luz, sem texturas)\n");
+        printf(" 'Q' / ESC      : encerra\n");
+        printf("===========================================\n\n");
+        fflush(stdout);
+    }
 
     glutMainLoop();
     return 0;

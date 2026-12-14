@@ -1,0 +1,10 @@
+==== Hardware detectado em Dec 13 2026 19:49:33 ====
+CPU              : Intel(R) Core(TM) i5-10400F CPU @ 2.90GHz
+CPU threads      : 12
+RAM total        : 31.87 GB
+OS               : Windows 10.0 build 19045
+OpenGL Vendor     : NVIDIA Corporation
+OpenGL Renderer   : NVIDIA GeForce GTX 1650/PCIe/SSE2
+OpenGL Version    : 4.6.0 NVIDIA 560.94
+GLSL Version      : 4.60 NVIDIA
+VRAM (NVX)        : 4096 MB
